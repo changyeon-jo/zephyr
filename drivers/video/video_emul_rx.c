@@ -33,6 +33,8 @@ struct emul_rx_data {
 #ifdef CONFIG_POLL
 	struct k_poll_signal *sig;
 #endif
+	/* Sequence number of the next frame */
+	uint32_t sequence;
 };
 
 static int emul_rx_set_frmival(const struct device *dev, struct video_frmival *frmival)
@@ -101,6 +103,11 @@ static int emul_rx_get_caps(const struct device *dev, struct video_caps *caps)
 static int emul_rx_set_stream(const struct device *dev, bool enable, enum video_buf_type type)
 {
 	const struct emul_rx_config *cfg = dev->config;
+	struct emul_rx_data *data = dev->data;
+
+	if (enable) {
+		data->sequence = 0;
+	}
 
 	/* A real hardware driver would first start / stop its own peripheral */
 	return enable ? video_stream_start(cfg->source_dev, type)
@@ -121,6 +128,7 @@ static void emul_rx_worker(struct k_work *work)
 	while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT)) != NULL) {
 		vbuf->bytesused = fmt->pitch * fmt->height;
 		vbuf->line_offset = 0;
+		vbuf->sequence = data->sequence++;
 
 		LOG_DBG("Inserting %u bytes into buffer %p", vbuf->bytesused, vbuf->buffer);
 

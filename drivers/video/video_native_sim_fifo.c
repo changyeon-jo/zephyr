@@ -82,7 +82,7 @@ struct video_nsi_fifo_data {
 	struct k_fifo fifo_in;
 	struct k_fifo fifo_out;
 	struct k_thread thread;
-	/** Protects streaming, fmt, fd, frame_offset, discard and the head of fifo_in */
+	/** Protects streaming, fmt, fd, frame_offset, discard, sequence and the head of fifo_in */
 	struct k_mutex lock;
 	/** Wakes the thread up when a buffer is queued or the stream is started */
 	struct k_sem wake_sem;
@@ -101,6 +101,8 @@ struct video_nsi_fifo_data {
 	bool discard;
 	/** The driver created the FIFO, so it removes it on exit */
 	bool created;
+	/** Sequence number of the next frame read from the FIFO, discarded frames included */
+	uint32_t sequence;
 };
 
 static void video_nsi_fifo_close(struct video_nsi_fifo_data *data)
@@ -171,6 +173,7 @@ static void video_nsi_fifo_deliver(struct video_nsi_fifo_data *data, struct vide
 
 	vbuf->bytesused = data->fmt.size;
 	vbuf->timestamp = k_uptime_get_32();
+	vbuf->sequence = data->sequence++;
 	vbuf->line_offset = 0;
 
 	k_fifo_put(&data->fifo_out, vbuf);
@@ -235,6 +238,8 @@ static void video_nsi_fifo_thread(void *p1, void *p2, void *p3)
 			data->frame_offset = 0;
 			if (data->discard) {
 				data->discard = false;
+				/* Not delivered, but counted as a dropped frame */
+				data->sequence++;
 			} else {
 				video_nsi_fifo_deliver(data, vbuf);
 			}
@@ -364,6 +369,7 @@ static int video_nsi_fifo_set_stream(const struct device *dev, bool enable,
 
 	LOG_INF("Reading frames from the host FIFO %s", data->path);
 
+	data->sequence = 0;
 	data->streaming = true;
 	k_sem_give(&data->wake_sem);
 

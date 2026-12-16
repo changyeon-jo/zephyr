@@ -83,6 +83,8 @@ struct video_sw_generator_data {
 	int pattern;
 	struct k_poll_signal *sig;
 	uint32_t frame_rate;
+	/* Sequence number of the next frame, frames without a buffer included */
+	uint32_t sequence;
 #ifdef CONFIG_VIDEO_SW_GENERATOR_H264
 	size_t h264_offset;
 #endif
@@ -307,6 +309,7 @@ static int video_sw_generator_set_stream(const struct device *dev, bool enable,
 	struct k_work_sync work_sync = {0};
 
 	if (enable) {
+		data->sequence = 0;
 		k_work_schedule(&data->work, K_MSEC(1000 / data->frame_rate));
 	} else {
 		k_work_cancel_delayable_sync(&data->work, &work_sync);
@@ -633,15 +636,21 @@ static void video_sw_generator_worker(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct video_sw_generator_data *data;
 	struct video_buffer *vbuf;
+	uint32_t sequence;
 
 	data = CONTAINER_OF(dwork, struct video_sw_generator_data, work);
 
 	k_work_reschedule(&data->work, K_MSEC(1000 / data->frame_rate));
 
+	/* A frame without a buffer is dropped, but still counted */
+	sequence = data->sequence++;
+
 	vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
 	if (vbuf == NULL) {
 		return;
 	}
+
+	vbuf->sequence = sequence;
 
 	switch (data->pattern) {
 	case VIDEO_PATTERN_COLOR_BAR:
