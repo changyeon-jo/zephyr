@@ -11,6 +11,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/video.h>
+#include <zephyr/drivers/video/emul_rx.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/util.h>
@@ -33,9 +34,27 @@ struct emul_rx_data {
 #ifdef CONFIG_POLL
 	struct k_poll_signal *sig;
 #endif
+	/* Statistics buffers, filled with each frame while the metadata stream runs */
+	struct k_fifo meta_fifo_in;
+	struct k_fifo meta_fifo_out;
+	bool meta_streaming;
 	/* Sequence number of the next frame */
 	uint32_t sequence;
 };
+
+static const struct video_format_cap emul_rx_meta_caps[] = {
+	{.pixelformat = VIDEO_META_FMT_EMUL_RX_STATS},
+	{0},
+};
+
+static void emul_rx_meta_fmt(struct video_format *fmt)
+{
+	fmt->pixelformat = VIDEO_META_FMT_EMUL_RX_STATS;
+	fmt->width = 0;
+	fmt->height = 0;
+	fmt->pitch = 0;
+	fmt->size = sizeof(struct video_emul_rx_stats);
+}
 
 static int emul_rx_set_frmival(const struct device *dev, struct video_frmival *frmival)
 {
@@ -64,6 +83,18 @@ static int emul_rx_set_fmt(const struct device *const dev, struct video_format *
 	struct emul_rx_data *data = dev->data;
 	int ret;
 
+	if (fmt->type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		if (fmt->pixelformat != VIDEO_META_FMT_EMUL_RX_STATS) {
+			return -ENOTSUP;
+		}
+		emul_rx_meta_fmt(fmt);
+		return 0;
+	}
+
+	if (fmt->type == VIDEO_BUF_TYPE_META_INPUT) {
+		return -ENOTSUP;
+	}
+
 	/* Propagate the format selection to the source */
 	ret = video_set_format(cfg->source_dev, fmt);
 	if (ret < 0) {
@@ -87,6 +118,11 @@ static int emul_rx_get_fmt(const struct device *dev, struct video_format *fmt)
 {
 	struct emul_rx_data *data = dev->data;
 
+	if (fmt->type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		emul_rx_meta_fmt(fmt);
+		return 0;
+	}
+
 	*fmt = data->fmt;
 	return 0;
 }
@@ -97,6 +133,15 @@ static int emul_rx_get_caps(const struct device *dev, struct video_caps *caps)
 
 	caps->min_vbuf_count = 1;
 
+	if (caps->type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		caps->format_caps = emul_rx_meta_caps;
+		return 0;
+	}
+
+	if (caps->type == VIDEO_BUF_TYPE_META_INPUT) {
+		return -ENOTSUP;
+	}
+
 	return video_get_caps(cfg->source_dev, caps);
 }
 
@@ -105,6 +150,15 @@ static int emul_rx_set_stream(const struct device *dev, bool enable, enum video_
 	const struct emul_rx_config *cfg = dev->config;
 	struct emul_rx_data *data = dev->data;
 
+	if (type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		data->meta_streaming = enable;
+		return 0;
+	}
+
+	if (type == VIDEO_BUF_TYPE_META_INPUT) {
+		return -ENOTSUP;
+	}
+
 	if (enable) {
 		data->sequence = 0;
 	}
@@ -112,6 +166,39 @@ static int emul_rx_set_stream(const struct device *dev, bool enable, enum video_
 	/* A real hardware driver would first start / stop its own peripheral */
 	return enable ? video_stream_start(cfg->source_dev, type)
 		      : video_stream_stop(cfg->source_dev, type);
+}
+
+/* Simulate a statistics block measuring the frame, if a statistics buffer is queued */
+static void emul_rx_fill_stats(struct emul_rx_data *data, const struct video_buffer *vbuf)
+{
+	struct video_emul_rx_stats stats = {.bytes = vbuf->bytesused};
+	struct video_buffer *mbuf;
+
+	if (!data->meta_streaming) {
+		return;
+	}
+
+	mbuf = k_fifo_get(&data->meta_fifo_in, K_NO_WAIT);
+	if (mbuf == NULL) {
+		return;
+	}
+
+	for (size_t i = 0; i < vbuf->bytesused; i++) {
+		stats.sum += vbuf->buffer[i];
+	}
+
+	memcpy(mbuf->buffer, &stats, sizeof(stats));
+	mbuf->bytesused = sizeof(stats);
+	mbuf->sequence = vbuf->sequence;
+	mbuf->timestamp = vbuf->timestamp;
+	mbuf->line_offset = 0;
+
+	k_fifo_put(&data->meta_fifo_out, mbuf);
+#ifdef CONFIG_POLL
+	if (data->sig != NULL) {
+		k_poll_signal_raise(data->sig, VIDEO_BUF_DONE);
+	}
+#endif
 }
 
 static void emul_rx_worker(struct k_work *work)
@@ -140,6 +227,8 @@ static void emul_rx_worker(struct k_work *work)
 			memcpy(vbuf->buffer + i, cfg->source_dev->data, fmt->pitch);
 		}
 
+		emul_rx_fill_stats(data, vbuf);
+
 		/* Once the buffer is completed, submit it to the video buffer */
 		k_fifo_put(&data->fifo_out, vbuf);
 #ifdef CONFIG_POLL
@@ -154,6 +243,21 @@ static int emul_rx_enqueue(const struct device *dev, struct video_buffer *vbuf)
 {
 	struct emul_rx_data *data = dev->data;
 	struct video_format *fmt = &data->fmt;
+
+	if (vbuf->type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		if (vbuf->size < sizeof(struct video_emul_rx_stats)) {
+			LOG_ERR("Buffer too small for the statistics");
+			return -ENOMEM;
+		}
+
+		vbuf->bytesused = 0;
+		k_fifo_put(&data->meta_fifo_in, vbuf);
+		return 0;
+	}
+
+	if (vbuf->type == VIDEO_BUF_TYPE_META_INPUT) {
+		return -ENOTSUP;
+	}
 
 	if (vbuf->size < fmt->pitch * fmt->height) {
 		LOG_ERR("Buffer too small for a full frame");
@@ -174,9 +278,10 @@ static int emul_rx_dequeue(const struct device *dev, struct video_buffer **vbufp
 			   k_timeout_t timeout)
 {
 	struct emul_rx_data *data = dev->data;
+	bool meta = (*vbufp != NULL) && ((*vbufp)->type == VIDEO_BUF_TYPE_META_OUTPUT);
 
 	/* All the processing is expected to happen in the worker */
-	*vbufp = k_fifo_get(&data->fifo_out, timeout);
+	*vbufp = k_fifo_get(meta ? &data->meta_fifo_out : &data->fifo_out, timeout);
 	if (*vbufp == NULL) {
 		return -EAGAIN;
 	}
@@ -201,6 +306,14 @@ static int emul_rx_flush(const struct device *dev, bool cancel)
 		/* Empty all the cancelled items */
 		while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT))) {
 			k_fifo_put(&data->fifo_out, vbuf);
+#ifdef CONFIG_POLL
+			if (data->sig != NULL) {
+				k_poll_signal_raise(data->sig, VIDEO_BUF_ABORTED);
+			}
+#endif
+		}
+		while ((vbuf = k_fifo_get(&data->meta_fifo_in, K_NO_WAIT))) {
+			k_fifo_put(&data->meta_fifo_out, vbuf);
 #ifdef CONFIG_POLL
 			if (data->sig != NULL) {
 				k_poll_signal_raise(data->sig, VIDEO_BUF_ABORTED);
@@ -271,6 +384,8 @@ int emul_rx_init(const struct device *dev)
 
 	k_fifo_init(&data->fifo_in);
 	k_fifo_init(&data->fifo_out);
+	k_fifo_init(&data->meta_fifo_in);
+	k_fifo_init(&data->meta_fifo_out);
 	k_work_init(&data->work, &emul_rx_worker);
 
 	return 0;
