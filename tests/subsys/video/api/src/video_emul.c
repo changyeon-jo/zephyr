@@ -178,6 +178,7 @@ ZTEST(video_common, test_video_vbuf)
 	zexpect_ok(video_dequeue(rx_dev, &vbuf, K_FOREVER));
 	zexpect_not_null(vbuf);
 	zexpect_equal(vbuf->bytesused, vbuf->size);
+	zexpect_equal(vbuf->sequence, 0, "first frame of the stream");
 
 	/* Enqueue back the same buffer */
 	zexpect_ok(video_enqueue(rx_dev, vbuf));
@@ -189,6 +190,7 @@ ZTEST(video_common, test_video_vbuf)
 	zexpect_ok(video_dequeue(rx_dev, &vbuf, K_FOREVER));
 	zexpect_not_null(vbuf);
 	zexpect_equal(vbuf->bytesused, vbuf->size);
+	zexpect_equal(vbuf->sequence, 1, "second frame of the stream");
 
 	/* Nothing left in the queue, possible to stop */
 	zexpect_ok(video_stream_stop(rx_dev, type));

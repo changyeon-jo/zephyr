@@ -369,6 +369,7 @@ ZTEST(video_native_sim_fifo, test_host_waits_while_buffers_are_held)
 	zassert_equal(video_fifo_test_write(test_writer_fd, test_frame, FIFO_SIZE), FIFO_SIZE,
 		      "the host writer could not write a whole frame");
 	zassert_ok(video_dequeue(fifo_dev, &vbuf, K_MSEC(1000)), "no frame was delivered");
+	zassert_equal(vbuf->sequence, 0, "the first frame of the stream is not frame 0");
 
 	/* The application holds the only buffer, so the next frame stays in the pipe */
 	test_frame_fill(0x22);
@@ -385,6 +386,7 @@ ZTEST(video_native_sim_fifo, test_host_waits_while_buffers_are_held)
 	zassert_equal(vbuf->bytesused, FIFO_SIZE, "the frame is not a whole frame");
 	zassert_mem_equal(vbuf->buffer, test_frame, FIFO_SIZE,
 			  "the second frame was lost or corrupted");
+	zassert_equal(vbuf->sequence, 1, "the frame that waited in the pipe is not frame 1");
 
 	zassert_ok(video_buffer_release(vbuf));
 }
@@ -420,6 +422,7 @@ ZTEST(video_native_sim_fifo, test_cancelling_mid_frame_keeps_frames_aligned)
 	zassert_ok(video_dequeue(fifo_dev, &vbuf, K_MSEC(1000)), "no frame was delivered");
 	zassert_mem_equal(vbuf->buffer, test_frame, FIFO_SIZE,
 			  "the frame is misaligned, the cancelled frame was not skipped");
+	zassert_equal(vbuf->sequence, 1, "the skipped frame was not counted as dropped");
 
 	zassert_ok(video_buffer_release(vbuf));
 }
