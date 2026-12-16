@@ -84,6 +84,13 @@ struct video_buffer {
 	 * endpoints.
 	 */
 	uint32_t timestamp;
+	/**
+	 * Frame sequence number, counted by the device from the start of the stream. Frames that
+	 * the device dropped, for example because no buffer was queued, are counted too, so a gap
+	 * between the sequence numbers of two buffers tells how many frames were lost. A
+	 * memory-to-memory device copies it from the input buffer to the output buffer.
+	 */
+	uint32_t sequence;
 	/** Line offset within frame this buffer represents, from the
 	 * beginning of the frame. This offset is given in pixels,
 	 * so `line_offset` * `pitch` provides offset from the start of

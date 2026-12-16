@@ -471,6 +471,10 @@ Libraries / Subsystems
     hold no value, such as a reset or a one-shot capture trigger, for which the driver is called on
     each write. :c:macro:`VIDEO_CTRL_FLAG_EXECUTE_ON_WRITE` makes a control with a value, such as
     a relative pan or zoom step, call the driver on each write even when the value does not change.
+  * :c:struct:`video_buffer` has a ``sequence`` field: the number of the frame, counted by the
+    device from the start of the stream. Frames that the device dropped are counted too, so an
+    application can tell how many frames it lost. The software pattern generator, the emulated
+    receiver and the ``native_sim`` FIFO source set it.
 
 * Shell
 
