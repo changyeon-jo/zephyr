@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <string.h>
+
 #include <zephyr/drivers/video.h>
+#include <zephyr/drivers/video/emul_rx.h>
 #include <zephyr/kernel.h>
 #include <zephyr/video/video.h>
 #include <zephyr/ztest.h>
@@ -254,6 +257,69 @@ ZTEST(video_emul, test_video_set_signal_null)
 	/* Only the device is checked */
 	zexpect_equal(video_set_signal(NULL, &sig), -EINVAL);
 	zexpect_equal(video_set_signal(NULL, NULL), -EINVAL);
+}
+
+ZTEST(video_common, test_video_meta)
+{
+	struct video_caps caps = {.type = VIDEO_BUF_TYPE_META_OUTPUT};
+	struct video_format fmt = {.type = VIDEO_BUF_TYPE_OUTPUT};
+	struct video_format meta_fmt = {
+		.type = VIDEO_BUF_TYPE_META_OUTPUT,
+		.pixelformat = VIDEO_META_FMT_EMUL_RX_STATS,
+	};
+	struct video_emul_rx_stats stats;
+	struct video_buffer *vbuf;
+	struct video_buffer *mbuf;
+	uint32_t sum = 0;
+
+	/* The statistics format is advertised on the metadata output */
+	zexpect_ok(video_get_caps(rx_dev, &caps));
+	zexpect_equal(caps.format_caps[0].pixelformat, VIDEO_META_FMT_EMUL_RX_STATS);
+	zexpect_equal(caps.format_caps[1].pixelformat, 0);
+
+	/* The emulated receiver has no metadata input */
+	caps.type = VIDEO_BUF_TYPE_META_INPUT;
+	zexpect_equal(video_get_caps(rx_dev, &caps), -ENOTSUP);
+
+	zexpect_ok(video_get_format(rx_dev, &fmt));
+	zexpect_ok(video_set_format(rx_dev, &meta_fmt));
+	zexpect_equal(meta_fmt.size, sizeof(struct video_emul_rx_stats));
+	zexpect_equal(meta_fmt.width, 0);
+
+	vbuf = video_buffer_alloc(fmt.pitch * fmt.height, K_NO_WAIT);
+	zassert_not_null(vbuf);
+	vbuf->type = VIDEO_BUF_TYPE_OUTPUT;
+	mbuf = video_buffer_alloc(meta_fmt.size, K_NO_WAIT);
+	zassert_not_null(mbuf);
+	mbuf->type = VIDEO_BUF_TYPE_META_OUTPUT;
+
+	zexpect_ok(video_stream_start(rx_dev, VIDEO_BUF_TYPE_META_OUTPUT));
+	zexpect_ok(video_stream_start(rx_dev, VIDEO_BUF_TYPE_OUTPUT));
+
+	/* The statistics buffer must be queued before the frame it measures */
+	zexpect_ok(video_enqueue(rx_dev, mbuf));
+	zexpect_ok(video_enqueue(rx_dev, vbuf));
+
+	zexpect_ok(video_dequeue(rx_dev, &vbuf, K_FOREVER));
+	zexpect_ok(video_dequeue(rx_dev, &mbuf, K_FOREVER));
+	zexpect_equal(vbuf->type, VIDEO_BUF_TYPE_OUTPUT);
+	zexpect_equal(mbuf->type, VIDEO_BUF_TYPE_META_OUTPUT);
+
+	/* The statistics belong to the frame and describe its content */
+	zexpect_equal(mbuf->sequence, vbuf->sequence);
+	zexpect_equal(mbuf->bytesused, sizeof(stats));
+	memcpy(&stats, mbuf->buffer, sizeof(stats));
+	for (size_t i = 0; i < vbuf->bytesused; i++) {
+		sum += vbuf->buffer[i];
+	}
+	zexpect_equal(stats.bytes, vbuf->bytesused);
+	zexpect_equal(stats.sum, sum);
+
+	zexpect_ok(video_stream_stop(rx_dev, VIDEO_BUF_TYPE_OUTPUT));
+	zexpect_ok(video_stream_stop(rx_dev, VIDEO_BUF_TYPE_META_OUTPUT));
+
+	video_buffer_release(vbuf);
+	video_buffer_release(mbuf);
 }
 
 ZTEST_SUITE(video_emul, NULL, NULL, NULL, NULL, NULL);
