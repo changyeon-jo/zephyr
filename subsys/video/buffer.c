@@ -148,7 +148,7 @@ struct video_buffer *video_import_buffer(uint8_t *mem, size_t sz)
 int video_enqueue(const struct device *dev, struct video_buffer *buf)
 {
 	if (dev == NULL || buf == NULL || buf->index >= CONFIG_VIDEO_BUFFER_POOL_NUM_MAX ||
-	    (buf->type != VIDEO_BUF_TYPE_INPUT && buf->type != VIDEO_BUF_TYPE_OUTPUT)) {
+	    !IN_RANGE(buf->type, VIDEO_BUF_TYPE_INPUT, VIDEO_BUF_TYPE_META_OUTPUT)) {
 		return -EINVAL;
 	}
 

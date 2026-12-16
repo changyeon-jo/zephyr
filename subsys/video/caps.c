@@ -12,7 +12,7 @@ LOG_MODULE_REGISTER(video_caps, CONFIG_VIDEO_LOG_LEVEL);
 int video_get_caps(const struct device *dev, struct video_caps *caps)
 {
 	if (dev == NULL || caps == NULL ||
-	    (caps->type != VIDEO_BUF_TYPE_INPUT && caps->type != VIDEO_BUF_TYPE_OUTPUT)) {
+	    !IN_RANGE(caps->type, VIDEO_BUF_TYPE_INPUT, VIDEO_BUF_TYPE_META_OUTPUT)) {
 		return -EINVAL;
 	}
 

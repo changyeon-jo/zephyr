@@ -475,6 +475,11 @@ Libraries / Subsystems
     device from the start of the stream. Frames that the device dropped are counted too, so an
     application can tell how many frames it lost. The software pattern generator, the emulated
     receiver and the ``native_sim`` FIFO source set it.
+  * Video devices can exchange metadata buffers with the application, such as image statistics
+    (:c:enumerator:`VIDEO_BUF_TYPE_META_OUTPUT`) or processing parameters
+    (:c:enumerator:`VIDEO_BUF_TYPE_META_INPUT`). Their format is a FourCC defined by the driver,
+    and a metadata buffer has the sequence number of the frame it belongs to. The emulated
+    receiver produces statistics of each frame.
 
 * Shell
 

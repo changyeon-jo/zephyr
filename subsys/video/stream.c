@@ -8,7 +8,7 @@
 
 int video_stream_start(const struct device *dev, enum video_buf_type type)
 {
-	if (dev == NULL || (type != VIDEO_BUF_TYPE_INPUT && type != VIDEO_BUF_TYPE_OUTPUT)) {
+	if (dev == NULL || !IN_RANGE(type, VIDEO_BUF_TYPE_INPUT, VIDEO_BUF_TYPE_META_OUTPUT)) {
 		return -EINVAL;
 	}
 
@@ -19,7 +19,7 @@ int video_stream_stop(const struct device *dev, enum video_buf_type type)
 {
 	int ret;
 
-	if (dev == NULL || (type != VIDEO_BUF_TYPE_INPUT && type != VIDEO_BUF_TYPE_OUTPUT)) {
+	if (dev == NULL || !IN_RANGE(type, VIDEO_BUF_TYPE_INPUT, VIDEO_BUF_TYPE_META_OUTPUT)) {
 		return -EINVAL;
 	}
 

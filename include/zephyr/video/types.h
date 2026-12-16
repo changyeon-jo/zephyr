@@ -38,12 +38,23 @@ extern "C" {
  * The direction (input or output) is defined from the device's point of view.
  * Devices like cameras support only output type, encoders support only input
  * types while m2m devices like ISP, PxP support both input and output types.
+ *
+ * Metadata buffers carry data about frames rather than images, such as image statistics coming
+ * out of a device or processing parameters going into it. Their format is given by a FourCC in
+ * @ref video_format.pixelformat and by @ref video_format.size, while width, height and pitch are
+ * 0 unless the metadata is made of lines. The layout of each format is defined by the driver that
+ * produces or consumes it. A metadata buffer that belongs to a frame has the same
+ * @ref video_buffer.sequence as that frame.
  */
 enum video_buf_type {
 	/** input buffer type */
 	VIDEO_BUF_TYPE_INPUT = 1,
 	/** output buffer type */
 	VIDEO_BUF_TYPE_OUTPUT = 2,
+	/** metadata input buffer type, such as processing parameters */
+	VIDEO_BUF_TYPE_META_INPUT = 3,
+	/** metadata output buffer type, such as image statistics */
+	VIDEO_BUF_TYPE_META_OUTPUT = 4,
 };
 
 /**
