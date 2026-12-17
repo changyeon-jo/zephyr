@@ -18,6 +18,7 @@
 #include <zephyr/video/video.h>
 
 #include "video_common.h"
+#include "video_emul_imager.h"
 
 LOG_MODULE_REGISTER(video_emul_imager, CONFIG_VIDEO_LOG_LEVEL);
 
@@ -61,12 +62,31 @@ struct emul_imager_mode {
 	/* More fields can be added according to the needs of the sensor driver */
 };
 
+/* Exposure and gain at which the image is 50% gray, the sensor's nominal brightness */
+#define EMUL_IMAGER_EXPOSURE_DEF 100
+#define EMUL_IMAGER_GAIN_DEF     16
+
 struct emul_imager_config {
 	struct i2c_dt_spec i2c;
+	/* Frames after which a new exposure or gain takes effect, as with real sensors */
+	uint8_t exposure_delay;
+	uint8_t gain_delay;
+};
+
+/* A control whose new value takes effect on a later frame */
+struct emul_imager_delayed {
+	/* Value in use for the current frame */
+	int32_t applied;
+	/* Value waiting for frame `at`, if `pending` */
+	int32_t value;
+	uint32_t at;
+	bool pending;
 };
 
 struct emul_imager_ctrls {
 	struct video_ctrl custom;
+	struct video_ctrl exposure;
+	struct video_ctrl gain;
 };
 
 struct emul_imager_data {
@@ -77,6 +97,13 @@ struct emul_imager_data {
 	enum emul_imager_fmt_id fmt_id;
 	struct video_format fmt;
 	struct emul_imager_ctrls ctrls;
+	/* Protects the fields below, used by the receiver at each frame */
+	struct k_spinlock lock;
+	struct emul_imager_delayed exposure;
+	struct emul_imager_delayed gain;
+	/* Number of frames started since the stream started */
+	uint32_t frame;
+	bool streaming;
 };
 
 /* All the I2C registers sent on various scenario */
@@ -192,11 +219,109 @@ static int emul_imager_write_multi(const struct device *const dev,
 	return 0;
 }
 
-static int emul_imager_set_ctrl(const struct device *dev, uint32_t id)
+/* Scale a pixel component by the exposure and gain in use, saturating at max */
+static uint32_t emul_imager_scale(const struct emul_imager_data *data, uint32_t value, uint32_t max)
+{
+	uint64_t scaled =
+		(uint64_t)value * (uint32_t)data->exposure.applied * (uint32_t)data->gain.applied;
+
+	scaled /= EMUL_IMAGER_EXPOSURE_DEF * EMUL_IMAGER_GAIN_DEF;
+
+	return (uint32_t)MIN(scaled, (uint64_t)max);
+}
+
+/*
+ * For the purpose of simulation, fill the image line buffer with gray, 50% at the nominal
+ * exposure and gain. This data will be collected by the video_emul_rx driver.
+ */
+static void emul_imager_fill_line(struct emul_imager_data *data)
+{
+	const struct video_format *fmt = &data->fmt;
+
+	if (fmt->pixelformat == VIDEO_PIX_FMT_RGB565) {
+		uint32_t r = emul_imager_scale(data, 0x0f, 0x1f);
+		uint32_t g = emul_imager_scale(data, 0x1f, 0x3f);
+		uint32_t b = emul_imager_scale(data, 0x0f, 0x1f);
+		uint16_t px = (uint16_t)((r << 11) | (g << 5) | b);
+
+		for (uint32_t i = 0; i < fmt->width; i++) {
+			((uint16_t *)data->framebuffer)[i] = sys_cpu_to_le16(px);
+		}
+	} else {
+		/* Y'CbCr: only the luma follows the exposure and gain */
+		memset(data->framebuffer, 0x7f, fmt->pitch);
+		for (uint32_t i = 0; i < fmt->pitch; i += 2) {
+			data->framebuffer[i] = (uint8_t)emul_imager_scale(data, 0x7f, 0xff);
+		}
+	}
+}
+
+/* Apply a new value now, or schedule it for the frame `delay` frames after the current one */
+static void emul_imager_delay_ctrl(struct emul_imager_data *data, struct emul_imager_delayed *ctrl,
+				   int32_t value, uint8_t delay)
+{
+	if (!data->streaming || delay == 0) {
+		ctrl->applied = value;
+		ctrl->pending = false;
+		emul_imager_fill_line(data);
+		return;
+	}
+
+	/* The current frame is the last one started, so the next one has index data->frame */
+	ctrl->value = value;
+	ctrl->at = data->frame + delay - 1U;
+	ctrl->pending = true;
+}
+
+/* Take a scheduled value if it is due on frame `frame`, and tell whether it changed */
+static bool emul_imager_take_ctrl(struct emul_imager_delayed *ctrl, uint32_t frame)
+{
+	if (!ctrl->pending || frame < ctrl->at) {
+		return false;
+	}
+
+	ctrl->applied = ctrl->value;
+	ctrl->pending = false;
+
+	return true;
+}
+
+void emul_imager_frame_start(const struct device *dev)
 {
 	struct emul_imager_data *data = dev->data;
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
+	uint32_t frame = data->frame++;
+	bool exposure = emul_imager_take_ctrl(&data->exposure, frame);
+	bool gain = emul_imager_take_ctrl(&data->gain, frame);
 
-	return emul_imager_write_reg(dev, EMUL_IMAGER_REG_CUSTOM, data->ctrls.custom.val);
+	if (exposure || gain) {
+		emul_imager_fill_line(data);
+	}
+
+	k_spin_unlock(&data->lock, key);
+}
+
+static int emul_imager_set_ctrl(const struct device *dev, uint32_t id)
+{
+	const struct emul_imager_config *cfg = dev->config;
+	struct emul_imager_data *data = dev->data;
+	k_spinlock_key_t key;
+
+	switch (id) {
+	case VIDEO_CID_EXPOSURE:
+		key = k_spin_lock(&data->lock);
+		emul_imager_delay_ctrl(data, &data->exposure, data->ctrls.exposure.val,
+				       cfg->exposure_delay);
+		k_spin_unlock(&data->lock, key);
+		return 0;
+	case VIDEO_CID_ANALOGUE_GAIN:
+		key = k_spin_lock(&data->lock);
+		emul_imager_delay_ctrl(data, &data->gain, data->ctrls.gain.val, cfg->gain_delay);
+		k_spin_unlock(&data->lock, key);
+		return 0;
+	default:
+		return emul_imager_write_reg(dev, EMUL_IMAGER_REG_CUSTOM, data->ctrls.custom.val);
+	}
 }
 
 /* Customize this function according to your "struct emul_imager_mode". */
@@ -291,19 +416,13 @@ static int emul_imager_set_fmt(const struct device *const dev, struct video_form
 		return ret;
 	}
 
-	/* For the purpose of simulation, fill the image line buffer with 50% gray, this data
-	 * will be collected by the video_emul_rx driver.
-	 */
-	if (fmt->pixelformat == VIDEO_PIX_FMT_RGB565) {
-		for (int i = 0; i < fmt->width; i++) {
-			((uint16_t *)data->framebuffer)[i] = sys_cpu_to_le16(0x7bef);
-		}
-	} else {
-		memset(data->framebuffer, 0x7f, fmt->pitch);
-	}
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
 
 	data->fmt_id = fmt_id;
 	data->fmt = *fmt;
+	emul_imager_fill_line(data);
+	k_spin_unlock(&data->lock, key);
+
 	return 0;
 }
 
@@ -323,6 +442,17 @@ static int emul_imager_get_caps(const struct device *dev, struct video_caps *cap
 
 static int emul_imager_set_stream(const struct device *dev, bool enable, enum video_buf_type type)
 {
+	struct emul_imager_data *data = dev->data;
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
+
+	/* A new stream starts with every scheduled value in effect */
+	data->streaming = enable;
+	data->frame = 0;
+	(void)emul_imager_take_ctrl(&data->exposure, UINT32_MAX);
+	(void)emul_imager_take_ctrl(&data->gain, UINT32_MAX);
+	emul_imager_fill_line(data);
+	k_spin_unlock(&data->lock, key);
+
 	return emul_imager_write_reg(dev, EMUL_IMAGER_REG_CTRL, enable ? 1 : 0);
 }
 
@@ -340,8 +470,19 @@ static DEVICE_API(video, emul_imager_driver_api) = {
 static int emul_imager_init_controls(const struct device *dev)
 {
 	struct emul_imager_data *drv_data = dev->data;
+	int ret;
 
-	return video_register_ctrl(&drv_data->ctrls.custom, dev);
+	ret = video_register_ctrl(&drv_data->ctrls.custom, dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = video_register_ctrl(&drv_data->ctrls.exposure, dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	return video_register_ctrl(&drv_data->ctrls.gain, dev);
 }
 
 int emul_imager_init(const struct device *dev)
@@ -351,8 +492,12 @@ int emul_imager_init(const struct device *dev)
 		.width = fmts[0].width_min,
 		.height = fmts[0].height_min,
 	};
+	struct emul_imager_data *data = dev->data;
 	uint8_t sensor_id;
 	int ret;
+
+	data->exposure.applied = EMUL_IMAGER_EXPOSURE_DEF;
+	data->gain.applied = EMUL_IMAGER_GAIN_DEF;
 
 	if (/* !i2c_is_ready_dt(&cfg->i2c) */ false) {
 		/* LOG_ERR("Bus %s is not ready", cfg->i2c.bus->name); */
@@ -385,10 +530,18 @@ int emul_imager_init(const struct device *dev)
 	static struct emul_imager_data emul_imager_data_##inst = {                                 \
 		.ctrls.custom = {.id = EMUL_IMAGER_CID_CUSTOM,                                     \
 				 .range = {.max = 255, .def = 128}},                               \
+		.ctrls.exposure = {.id = VIDEO_CID_EXPOSURE,                                       \
+				   .range = {.min = 1,                                             \
+					     .max = 1000,                                          \
+					     .def = EMUL_IMAGER_EXPOSURE_DEF}},                    \
+		.ctrls.gain = {.id = VIDEO_CID_ANALOGUE_GAIN,                                      \
+			       .range = {.min = 1, .max = 64, .def = EMUL_IMAGER_GAIN_DEF}},       \
 	};                                                                                         \
                                                                                                    \
 	static const struct emul_imager_config emul_imager_cfg_##inst = {                          \
 		.i2c = /* I2C_DT_SPEC_INST_GET(inst) */ {0},                                       \
+		.exposure_delay = DT_INST_PROP(inst, exposure_delay),                              \
+		.gain_delay = DT_INST_PROP(inst, gain_delay),                                      \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(inst, &emul_imager_init, NULL, &emul_imager_data_##inst,             \

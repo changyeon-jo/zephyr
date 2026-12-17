@@ -7,6 +7,22 @@ compatible: "zephyr,video-emul-imager"
 
 include: i2c-device.yaml
 
+properties:
+  exposure-delay:
+    type: int
+    default: 0
+    description: |
+      Number of frames after which a new exposure takes effect while streaming, as with real
+      sensors that latch exposure registers at a frame boundary. A value of 1 applies it to the
+      next frame; 0 applies it at once.
+
+  gain-delay:
+    type: int
+    default: 0
+    description: |
+      Number of frames after which a new analogue gain takes effect while streaming. A value of
+      1 applies it to the next frame; 0 applies it at once.
+
 child-binding:
   child-binding:
     include: video-interfaces.yaml
