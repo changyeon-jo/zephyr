@@ -7,6 +7,14 @@ compatible: "zephyr,video-emul-rx"
 
 include: base.yaml
 
+properties:
+  frame-pacing:
+    type: boolean
+    description: |
+      Produce frames at the frame rate of the source, as a real receiver does, instead of as
+      soon as a buffer is queued. A frame that finds no buffer is dropped, but still counted in
+      the sequence numbers.
+
 child-binding:
   child-binding:
     include: video-interfaces.yaml

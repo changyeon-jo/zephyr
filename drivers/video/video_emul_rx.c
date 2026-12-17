@@ -18,11 +18,14 @@
 #include <zephyr/video/video.h>
 
 #include "video_common.h"
+#include "video_emul_imager.h"
 
 LOG_MODULE_REGISTER(video_emul_rx, CONFIG_VIDEO_LOG_LEVEL);
 
 struct emul_rx_config {
 	const struct device *source_dev;
+	/* Produce frames at the source's frame rate, dropping those that find no buffer */
+	bool frame_pacing;
 };
 
 struct emul_rx_data {
@@ -40,6 +43,9 @@ struct emul_rx_data {
 	bool meta_streaming;
 	/* Sequence number of the next frame */
 	uint32_t sequence;
+	/* Frame clock, with frame-pacing */
+	struct k_timer frame_timer;
+	struct k_work frame_work;
 };
 
 static const struct video_format_cap emul_rx_meta_caps[] = {
@@ -149,6 +155,9 @@ static int emul_rx_set_stream(const struct device *dev, bool enable, enum video_
 {
 	const struct emul_rx_config *cfg = dev->config;
 	struct emul_rx_data *data = dev->data;
+	struct video_frmival frmival;
+	k_timeout_t period;
+	int ret;
 
 	if (type == VIDEO_BUF_TYPE_META_OUTPUT) {
 		data->meta_streaming = enable;
@@ -161,11 +170,28 @@ static int emul_rx_set_stream(const struct device *dev, bool enable, enum video_
 
 	if (enable) {
 		data->sequence = 0;
+	} else if (cfg->frame_pacing) {
+		k_timer_stop(&data->frame_timer);
+		k_work_cancel(&data->frame_work);
 	}
 
 	/* A real hardware driver would first start / stop its own peripheral */
-	return enable ? video_stream_start(cfg->source_dev, type)
-		      : video_stream_stop(cfg->source_dev, type);
+	ret = enable ? video_stream_start(cfg->source_dev, type)
+		     : video_stream_stop(cfg->source_dev, type);
+	if (ret < 0 || !enable || !cfg->frame_pacing) {
+		return ret;
+	}
+
+	ret = video_get_frmival(cfg->source_dev, &frmival);
+	if (ret < 0 || frmival.denominator == 0) {
+		return -EIO;
+	}
+
+	period = K_USEC(
+		DIV_ROUND_CLOSEST((uint64_t)USEC_PER_SEC * frmival.numerator, frmival.denominator));
+	k_timer_start(&data->frame_timer, period, period);
+
+	return 0;
 }
 
 /* Simulate a statistics block measuring the frame, if a statistics buffer is queued */
@@ -201,46 +227,84 @@ static void emul_rx_fill_stats(struct emul_rx_data *data, const struct video_buf
 #endif
 }
 
+/* Receive the frame that the imager just started into the buffer */
+static void emul_rx_fill(struct emul_rx_data *data, struct video_buffer *vbuf, uint32_t sequence)
+{
+	const struct emul_rx_config *cfg = data->dev->config;
+	struct video_format *fmt = &data->fmt;
+
+	vbuf->bytesused = fmt->pitch * fmt->height;
+	vbuf->line_offset = 0;
+	vbuf->sequence = sequence;
+	vbuf->timestamp = k_uptime_get_32();
+
+	LOG_DBG("Inserting %u bytes into buffer %p", vbuf->bytesused, vbuf->buffer);
+
+	/* Simulate the MIPI/DVP hardware transferring image data line-by-line from the
+	 * imager to the video buffer memory using DMA copying the data line-by-line over
+	 * the whole frame. vbuf->size is already checked in emul_rx_enqueue().
+	 */
+	for (size_t i = 0; i + fmt->pitch <= vbuf->bytesused; i += fmt->pitch) {
+		memcpy(vbuf->buffer + i, cfg->source_dev->data, fmt->pitch);
+	}
+
+	emul_rx_fill_stats(data, vbuf);
+
+	/* Once the buffer is completed, submit it to the video buffer */
+	k_fifo_put(&data->fifo_out, vbuf);
+#ifdef CONFIG_POLL
+	if (data->sig != NULL) {
+		k_poll_signal_raise(data->sig, VIDEO_BUF_DONE);
+	}
+#endif
+}
+
+/* Without frame-pacing, a frame is produced as soon as a buffer is queued */
 static void emul_rx_worker(struct k_work *work)
 {
 	struct emul_rx_data *data = CONTAINER_OF(work, struct emul_rx_data, work);
-	const struct device *dev = data->dev;
-	const struct emul_rx_config *cfg = dev->config;
+	const struct emul_rx_config *cfg = data->dev->config;
 	struct video_format *fmt = &data->fmt;
-	struct video_buffer *vbuf = vbuf;
+	struct video_buffer *vbuf;
 
 	LOG_DBG("Queueing a frame of %u bytes in format %x %ux%u", fmt->pitch * fmt->height,
 		fmt->pixelformat, fmt->width, fmt->height);
 
 	while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT)) != NULL) {
-		vbuf->bytesused = fmt->pitch * fmt->height;
-		vbuf->line_offset = 0;
-		vbuf->sequence = data->sequence++;
-
-		LOG_DBG("Inserting %u bytes into buffer %p", vbuf->bytesused, vbuf->buffer);
-
-		/* Simulate the MIPI/DVP hardware transferring image data line-by-line from the
-		 * imager to the video buffer memory using DMA copying the data line-by-line over
-		 * the whole frame. vbuf->size is already checked in emul_rx_enqueue().
-		 */
-		for (size_t i = 0; i + fmt->pitch <= vbuf->bytesused; i += fmt->pitch) {
-			memcpy(vbuf->buffer + i, cfg->source_dev->data, fmt->pitch);
-		}
-
-		emul_rx_fill_stats(data, vbuf);
-
-		/* Once the buffer is completed, submit it to the video buffer */
-		k_fifo_put(&data->fifo_out, vbuf);
-#ifdef CONFIG_POLL
-		if (data->sig != NULL) {
-			k_poll_signal_raise(data->sig, VIDEO_BUF_DONE);
-		}
-#endif
+		emul_imager_frame_start(cfg->source_dev);
+		emul_rx_fill(data, vbuf, data->sequence++);
 	}
+}
+
+/* With frame-pacing, a frame is produced at each tick, and dropped if no buffer is queued */
+static void emul_rx_frame_worker(struct k_work *work)
+{
+	struct emul_rx_data *data = CONTAINER_OF(work, struct emul_rx_data, frame_work);
+	const struct emul_rx_config *cfg = data->dev->config;
+	uint32_t sequence = data->sequence++;
+	struct video_buffer *vbuf;
+
+	emul_imager_frame_start(cfg->source_dev);
+
+	vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
+	if (vbuf == NULL) {
+		LOG_DBG("Frame %u dropped: no buffer", sequence);
+		return;
+	}
+
+	emul_rx_fill(data, vbuf, sequence);
+}
+
+static void emul_rx_frame_tick(struct k_timer *timer)
+{
+	struct emul_rx_data *data = CONTAINER_OF(timer, struct emul_rx_data, frame_timer);
+
+	k_work_submit(&data->frame_work);
 }
 
 static int emul_rx_enqueue(const struct device *dev, struct video_buffer *vbuf)
 {
+	const struct emul_rx_config *cfg = dev->config;
 	struct emul_rx_data *data = dev->data;
 	struct video_format *fmt = &data->fmt;
 
@@ -269,7 +333,9 @@ static int emul_rx_enqueue(const struct device *dev, struct video_buffer *vbuf)
 
 	/* Submit the buffer for processing in the worker, where everything happens */
 	k_fifo_put(&data->fifo_in, vbuf);
-	k_work_submit(&data->work);
+	if (!cfg->frame_pacing) {
+		k_work_submit(&data->work);
+	}
 
 	return 0;
 }
@@ -291,6 +357,7 @@ static int emul_rx_dequeue(const struct device *dev, struct video_buffer **vbufp
 
 static int emul_rx_flush(const struct device *dev, bool cancel)
 {
+	const struct emul_rx_config *cfg = dev->config;
 	struct emul_rx_data *data = dev->data;
 	struct k_work_sync sync;
 
@@ -319,6 +386,11 @@ static int emul_rx_flush(const struct device *dev, bool cancel)
 				k_poll_signal_raise(data->sig, VIDEO_BUF_ABORTED);
 			}
 #endif
+		}
+	} else if (cfg->frame_pacing) {
+		/* Wait for the frame clock to fill all the queued buffers */
+		while (!k_fifo_is_empty(&data->fifo_in)) {
+			k_sleep(K_MSEC(1));
 		}
 	} else {
 		/* Process all the remaining items from the queue */
@@ -387,6 +459,8 @@ int emul_rx_init(const struct device *dev)
 	k_fifo_init(&data->meta_fifo_in);
 	k_fifo_init(&data->meta_fifo_out);
 	k_work_init(&data->work, &emul_rx_worker);
+	k_work_init(&data->frame_work, &emul_rx_frame_worker);
+	k_timer_init(&data->frame_timer, &emul_rx_frame_tick, NULL);
 
 	return 0;
 }
@@ -396,6 +470,7 @@ int emul_rx_init(const struct device *dev)
 #define EMUL_RX_DEFINE(n)                                                                          \
 	static const struct emul_rx_config emul_rx_cfg_##n = {                                     \
 		.source_dev = SOURCE_DEV(n),                                                       \
+		.frame_pacing = DT_INST_PROP(n, frame_pacing),                                     \
 	};                                                                                         \
                                                                                                    \
 	static struct emul_rx_data emul_rx_data_##n = {                                            \
