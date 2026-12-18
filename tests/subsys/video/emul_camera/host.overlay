@@ -1,0 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* The test writes the scene to this FIFO, created in the directory the test runs from */
+&test_video_emul_imager {
+	fifo-path = "video-emul-camera-test.fifo";
+};
