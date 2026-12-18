@@ -25,17 +25,15 @@ static const struct device *const rx_dev = DEVICE_DT_GET(DT_NODELABEL(test_video
 static struct video_buffer *vbuf;
 static struct video_buffer *mbuf;
 
-/* RGB565 gray that the imager produces for an exposure and a gain */
-static uint16_t gray(uint32_t exposure, uint32_t gain)
-{
-	uint32_t num = exposure * gain;
-	uint32_t den = EXPOSURE_DEF * GAIN_DEF;
-	uint32_t r = MIN(0x0fU * num / den, 0x1fU);
-	uint32_t g = MIN(0x1fU * num / den, 0x3fU);
-	uint32_t b = MIN(0x0fU * num / den, 0x1fU);
-
-	return (uint16_t)((r << 11) | (g << 5) | b);
-}
+/*
+ * RGB565 gray that the imager produces when the light is scaled by 1, 2 and 4: 50% gray decoded
+ * from sRGB to linear light, scaled, saturated and encoded again (values computed offline with
+ * the sRGB transfer function).
+ */
+#define GRAY_X1 0x7bef
+#define GRAY_X2 0xad55
+#define GRAY_X4 0xe75c
+#define WHITE   0xffff
 
 static void set_ctrl(uint32_t id, int32_t val)
 {
@@ -160,24 +158,26 @@ ZTEST(video_emul_camera, test_exposure_and_gain_change_the_image)
 
 	stream_start();
 	capture();
-	zassert_equal(first_pixel(), gray(EXPOSURE_DEF, GAIN_DEF), "pixel 0x%04x", first_pixel());
+	zassert_equal(first_pixel(), GRAY_X1, "pixel 0x%04x", first_pixel());
 	sum = stats_sum();
 	emul_camera_after(NULL);
 
-	/* Twice the exposure doubles every component of the gray, and the statistics see it */
+	/*
+	 * Twice the exposure doubles the light, and the statistics follow the image (they sum
+	 * bytes, which is not a brightness for RGB565, so only check that they changed).
+	 */
 	set_ctrl(VIDEO_CID_EXPOSURE, 2 * EXPOSURE_DEF);
 	stream_start();
 	capture();
-	zassert_equal(first_pixel(), gray(2 * EXPOSURE_DEF, GAIN_DEF), "pixel 0x%04x",
-		      first_pixel());
-	zassert_true(stats_sum() > sum, "statistics %u, before %u", stats_sum(), sum);
+	zassert_equal(first_pixel(), GRAY_X2, "pixel 0x%04x", first_pixel());
+	zassert_not_equal(stats_sum(), sum, "statistics unchanged: %u", sum);
 	emul_camera_after(NULL);
 
 	/* Too much light saturates */
-	set_ctrl(VIDEO_CID_ANALOGUE_GAIN, 4 * GAIN_DEF);
+	set_ctrl(VIDEO_CID_EXPOSURE, 10 * EXPOSURE_DEF);
 	stream_start();
 	capture();
-	zassert_equal(first_pixel(), 0xffff, "pixel 0x%04x", first_pixel());
+	zassert_equal(first_pixel(), WHITE, "pixel 0x%04x", first_pixel());
 }
 
 ZTEST(video_emul_camera, test_controls_take_effect_frames_later)
@@ -186,7 +186,7 @@ ZTEST(video_emul_camera, test_controls_take_effect_frames_later)
 
 	stream_start();
 	sequence = capture();
-	zassert_equal(first_pixel(), gray(EXPOSURE_DEF, GAIN_DEF));
+	zassert_equal(first_pixel(), GRAY_X1);
 
 	/*
 	 * Set both together: as on many sensors, the gain lands on the next frame and the exposure
@@ -196,12 +196,10 @@ ZTEST(video_emul_camera, test_controls_take_effect_frames_later)
 	set_ctrl(VIDEO_CID_ANALOGUE_GAIN, 2 * GAIN_DEF);
 
 	zassert_equal(capture(), sequence + 1);
-	zassert_equal(first_pixel(), gray(EXPOSURE_DEF, 2 * GAIN_DEF), "frame %u: 0x%04x",
-		      vbuf->sequence, first_pixel());
+	zassert_equal(first_pixel(), GRAY_X2, "frame %u: 0x%04x", vbuf->sequence, first_pixel());
 
 	zassert_equal(capture(), sequence + 2);
-	zassert_equal(first_pixel(), gray(2 * EXPOSURE_DEF, 2 * GAIN_DEF), "frame %u: 0x%04x",
-		      vbuf->sequence, first_pixel());
+	zassert_equal(first_pixel(), GRAY_X4, "frame %u: 0x%04x", vbuf->sequence, first_pixel());
 }
 
 ZTEST(video_emul_camera, test_controls_count_dropped_frames)
@@ -215,8 +213,7 @@ ZTEST(video_emul_camera, test_controls_count_dropped_frames)
 	set_ctrl(VIDEO_CID_EXPOSURE, 2 * EXPOSURE_DEF);
 	k_sleep(K_MSEC(500));
 	zassert_true(capture() > sequence + 2);
-	zassert_equal(first_pixel(), gray(2 * EXPOSURE_DEF, GAIN_DEF), "frame %u: 0x%04x",
-		      vbuf->sequence, first_pixel());
+	zassert_equal(first_pixel(), GRAY_X2, "frame %u: 0x%04x", vbuf->sequence, first_pixel());
 }
 
 ZTEST_SUITE(video_emul_camera, NULL, emul_camera_setup, emul_camera_before, emul_camera_after,

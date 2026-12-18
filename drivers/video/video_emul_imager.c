@@ -101,6 +101,10 @@ struct emul_imager_data {
 	struct k_spinlock lock;
 	struct emul_imager_delayed exposure;
 	struct emul_imager_delayed gain;
+	/* Component values after the exposure and gain in use, for 5, 6 and 8-bit components */
+	uint8_t lut5[32];
+	uint8_t lut6[64];
+	uint8_t lut8[256];
 	/* Number of frames started since the stream started */
 	uint32_t frame;
 	bool streaming;
@@ -219,15 +223,86 @@ static int emul_imager_write_multi(const struct device *const dev,
 	return 0;
 }
 
-/* Scale a pixel component by the exposure and gain in use, saturating at max */
-static uint32_t emul_imager_scale(const struct emul_imager_data *data, uint32_t value, uint32_t max)
+/*
+ * The imager outputs gamma-encoded images, as cameras do, while exposure and gain act on the
+ * light. Decoding table of the sRGB transfer function, from an 8-bit value to linear light on
+ * 16 bits.
+ */
+static const uint16_t emul_imager_srgb_to_linear[256] = {
+	0,     20,    40,    60,    80,    99,    119,   139,   159,   179,   199,   219,   241,
+	264,   288,   313,   340,   367,   396,   427,   458,   491,   526,   562,   599,   637,
+	677,   718,   761,   805,   851,   898,   947,   997,   1048,  1101,  1156,  1212,  1270,
+	1330,  1391,  1453,  1517,  1583,  1651,  1720,  1790,  1863,  1937,  2013,  2090,  2170,
+	2250,  2333,  2418,  2504,  2592,  2681,  2773,  2866,  2961,  3058,  3157,  3258,  3360,
+	3464,  3570,  3678,  3788,  3900,  4014,  4129,  4247,  4366,  4488,  4611,  4736,  4864,
+	4993,  5124,  5257,  5392,  5530,  5669,  5810,  5953,  6099,  6246,  6395,  6547,  6700,
+	6856,  7014,  7174,  7335,  7500,  7666,  7834,  8004,  8177,  8352,  8528,  8708,  8889,
+	9072,  9258,  9445,  9635,  9828,  10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446,
+	11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387,
+	14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727,
+	18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481,
+	21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662,
+	26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282,
+	30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355,
+	35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891,
+	41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903,
+	47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401,
+	53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396,
+	60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
+};
+
+/* Encode linear light to the nearest 8-bit value */
+static uint8_t emul_imager_linear_to_srgb(uint32_t linear)
 {
-	uint64_t scaled =
-		(uint64_t)value * (uint32_t)data->exposure.applied * (uint32_t)data->gain.applied;
+	size_t lo = 0;
+	size_t hi = ARRAY_SIZE(emul_imager_srgb_to_linear) - 1;
 
-	scaled /= EMUL_IMAGER_EXPOSURE_DEF * EMUL_IMAGER_GAIN_DEF;
+	while (lo < hi) {
+		size_t mid = (lo + hi + 1) / 2;
 
-	return (uint32_t)MIN(scaled, (uint64_t)max);
+		if (emul_imager_srgb_to_linear[mid] <= linear) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+
+	if ((lo < ARRAY_SIZE(emul_imager_srgb_to_linear) - 1) &&
+	    ((emul_imager_srgb_to_linear[lo + 1] - linear) <
+	     (linear - emul_imager_srgb_to_linear[lo]))) {
+		lo++;
+	}
+
+	return (uint8_t)lo;
+}
+
+/*
+ * Update the transfer of each component value for the exposure and gain in use: decode it to
+ * linear light, scale it, saturate it, and encode it again.
+ */
+static void emul_imager_update_luts(struct emul_imager_data *data)
+{
+	uint32_t num = (uint32_t)data->exposure.applied * (uint32_t)data->gain.applied;
+	uint32_t den = EMUL_IMAGER_EXPOSURE_DEF * EMUL_IMAGER_GAIN_DEF;
+
+	for (uint32_t v = 0; v < ARRAY_SIZE(data->lut8); v++) {
+		uint64_t linear = (uint64_t)emul_imager_srgb_to_linear[v] * num / den;
+
+		data->lut8[v] = emul_imager_linear_to_srgb((uint32_t)MIN(linear, UINT16_MAX));
+	}
+
+	/* 5 and 6-bit components of RGB565, through their 8-bit expansion */
+	for (uint32_t v = 0; v < ARRAY_SIZE(data->lut5); v++) {
+		uint32_t out = data->lut8[(v << 3) | (v >> 2)];
+
+		data->lut5[v] = (uint8_t)((out * 0x1f + 0x7f) / 0xff);
+	}
+
+	for (uint32_t v = 0; v < ARRAY_SIZE(data->lut6); v++) {
+		uint32_t out = data->lut8[(v << 2) | (v >> 4)];
+
+		data->lut6[v] = (uint8_t)((out * 0x3f + 0x7f) / 0xff);
+	}
 }
 
 /*
@@ -238,11 +313,11 @@ static void emul_imager_fill_line(struct emul_imager_data *data)
 {
 	const struct video_format *fmt = &data->fmt;
 
+	emul_imager_update_luts(data);
+
 	if (fmt->pixelformat == VIDEO_PIX_FMT_RGB565) {
-		uint32_t r = emul_imager_scale(data, 0x0f, 0x1f);
-		uint32_t g = emul_imager_scale(data, 0x1f, 0x3f);
-		uint32_t b = emul_imager_scale(data, 0x0f, 0x1f);
-		uint16_t px = (uint16_t)((r << 11) | (g << 5) | b);
+		uint16_t px = (uint16_t)((data->lut5[0x0f] << 11) | (data->lut6[0x1f] << 5) |
+					 data->lut5[0x0f]);
 
 		for (uint32_t i = 0; i < fmt->width; i++) {
 			((uint16_t *)data->framebuffer)[i] = sys_cpu_to_le16(px);
@@ -251,7 +326,7 @@ static void emul_imager_fill_line(struct emul_imager_data *data)
 		/* Y'CbCr: only the luma follows the exposure and gain */
 		memset(data->framebuffer, 0x7f, fmt->pitch);
 		for (uint32_t i = 0; i < fmt->pitch; i += 2) {
-			data->framebuffer[i] = (uint8_t)emul_imager_scale(data, 0x7f, 0xff);
+			data->framebuffer[i] = data->lut8[0x7f];
 		}
 	}
 }
