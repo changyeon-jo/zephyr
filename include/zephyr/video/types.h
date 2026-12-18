@@ -102,6 +102,11 @@ struct video_buffer {
 	 * memory-to-memory device copies it from the input buffer to the output buffer.
 	 */
 	uint32_t sequence;
+	/**
+	 * Tag of the group of controls that took effect on this frame, as given to
+	 * video_queue_ctrls(), or 0 if none did. Metadata buffers of the frame carry it too.
+	 */
+	uint32_t tag;
 	/** Line offset within frame this buffer represents, from the
 	 * beginning of the frame. This offset is given in pixels,
 	 * so `line_offset` * `pitch` provides offset from the start of

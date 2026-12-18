@@ -475,6 +475,10 @@ Libraries / Subsystems
     device from the start of the stream. Frames that the device dropped are counted too, so an
     application can tell how many frames it lost. The software pattern generator, the emulated
     receiver and the ``native_sim`` FIFO source set it.
+  * :c:func:`video_queue_ctrls` applies a group of controls, such as the exposure and the gain,
+    together on the first frame on which all of them can take effect, and sets the ``tag`` field
+    of :c:struct:`video_buffer` on that frame and its metadata, so that an application knows
+    which frame has the new values. Groups queued back to back land on consecutive frames.
   * Video devices can exchange metadata buffers with the application, such as image statistics
     (:c:enumerator:`VIDEO_BUF_TYPE_META_OUTPUT`) or processing parameters
     (:c:enumerator:`VIDEO_BUF_TYPE_META_INPUT`). Their format is a FourCC defined by the driver,

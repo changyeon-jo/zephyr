@@ -165,6 +165,11 @@ int video_enqueue(const struct device *dev, struct video_buffer *buf)
 
 	video_buf[buf->index].type = buf->type;
 
+	/* Received buffers carry no tag unless the driver sets one on their frame */
+	if (buf->type == VIDEO_BUF_TYPE_OUTPUT || buf->type == VIDEO_BUF_TYPE_META_OUTPUT) {
+		video_buf[buf->index].tag = 0;
+	}
+
 	return video_driver_enqueue(dev, &video_buf[buf->index]);
 }
 

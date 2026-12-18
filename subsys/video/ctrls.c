@@ -238,6 +238,62 @@ restore:
 	return ret;
 }
 
+int video_queue_ctrls(const struct device *dev, const struct video_control *ctrls, size_t count,
+		      uint32_t tag)
+{
+	const struct device *owner = NULL;
+	struct video_ctrl *ctrl;
+	int ret;
+
+	if (dev == NULL || ctrls == NULL || count == 0 || tag == 0) {
+		return -EINVAL;
+	}
+
+	for (size_t i = 0; i < count; i++) {
+		ret = video_find_ctrl(dev, ctrls[i].id, &ctrl);
+		if (ret < 0) {
+			LOG_DBG("Control 0x%08x not found for %s", ctrls[i].id, dev->name);
+			return ret;
+		}
+
+		if (ctrl->flags & (VIDEO_CTRL_FLAG_READ_ONLY | VIDEO_CTRL_FLAG_INACTIVE)) {
+			return -EACCES;
+		}
+
+		/* Only controls holding a 32-bit value for now */
+		if (ctrl->type == VIDEO_CTRL_TYPE_INTEGER64 ||
+		    ctrl->type == VIDEO_CTRL_TYPE_BUTTON) {
+			return -ENOTSUP;
+		}
+
+		if (!IN_RANGE(ctrls[i].val, ctrl->range.min, ctrl->range.max)) {
+			LOG_ERR("Control id 0x%08x value is invalid for %s", ctrls[i].id,
+				dev->name);
+			return -ERANGE;
+		}
+
+		if (owner == NULL) {
+			owner = ctrl->vdev->dev;
+		} else if (owner != ctrl->vdev->dev) {
+			LOG_ERR("Controls of %s and %s cannot be queued together", owner->name,
+				ctrl->vdev->dev->name);
+			return -EINVAL;
+		}
+	}
+
+	ret = video_driver_queue_ctrls(owner, ctrls, count, tag);
+	if (ret < 0) {
+		return ret;
+	}
+
+	for (size_t i = 0; i < count; i++) {
+		(void)video_find_ctrl(dev, ctrls[i].id, &ctrl);
+		ctrl->val = ctrls[i].val;
+	}
+
+	return 0;
+}
+
 static inline const char *video_get_ctrl_name(uint32_t id)
 {
 	switch (id) {

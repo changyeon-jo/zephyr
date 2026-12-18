@@ -199,6 +199,38 @@ int video_set_ctrl(const struct device *dev, struct video_control *control);
 int video_get_ctrl(const struct device *dev, struct video_control *control);
 
 /**
+ * @brief Apply a group of controls together on a later frame, and tag that frame.
+ *
+ * Sensors latch controls such as the exposure and the gain a different number of frames after
+ * they are written, so setting them one by one with video_set_ctrl() can produce frames with
+ * some of the new values only. This applies all of them on the same frame: the first one on
+ * which every control can take effect, and after the frame of the previous group, so that
+ * groups queued back to back land on consecutive frames, for instance to bracket the exposure.
+ *
+ * The buffers of that frame, including its metadata buffers, have their @c tag field set to
+ * @p tag, which tells the application which frame has the new values. Frames dropped by the
+ * device take their tag with them.
+ *
+ * All the controls must belong to the same device, which must support it. Once queued, the
+ * values are those that video_get_ctrl() returns.
+ *
+ * @param dev Pointer to the device structure.
+ * @param ctrls Controls and their values.
+ * @param count Number of controls in @p ctrls.
+ * @param tag Value to set on the buffers of the frame, not 0.
+ *
+ * @retval 0 on success.
+ * @retval -EINVAL Parameters are invalid, or the controls belong to different devices.
+ * @retval -ERANGE A value is outside of the control range.
+ * @retval -EACCES A control is read-only or inactive.
+ * @retval -ENOTSUP A control is not found, or cannot be applied on a given frame.
+ * @retval -ENOSYS The device does not support it.
+ * @retval -ENOBUFS Too many groups are waiting for their frame.
+ */
+int video_queue_ctrls(const struct device *dev, const struct video_control *ctrls, size_t count,
+		      uint32_t tag);
+
+/**
  * @brief Query information about a control.
  *
  * Applications set the id field of the query structure, the function fills the rest of this

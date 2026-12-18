@@ -213,6 +213,13 @@ typedef int (*video_api_set_stream_t)(const struct device *dev, bool enable,
 typedef int (*video_api_ctrl_t)(const struct device *dev, uint32_t cid);
 
 /**
+ * @brief Callback API to apply a group of controls on a later frame.
+ * See @a video_driver_queue_ctrls() for argument description.
+ */
+typedef int (*video_api_queue_ctrls_t)(const struct device *dev, const struct video_control *ctrls,
+				       size_t count, uint32_t tag);
+
+/**
  * @brief Callback API to get capabilities of a video endpoint.
  * See @a video_get_caps() for argument description.
  */
@@ -307,6 +314,10 @@ __subsystem struct video_driver_api {
 	 * @driver_ops_optional @copybrief video_driver_transform_cap
 	 */
 	video_api_transform_cap_t transform_cap;
+	/**
+	 * @driver_ops_optional @copybrief video_driver_queue_ctrls
+	 */
+	video_api_queue_ctrls_t queue_ctrls;
 };
 
 /**
@@ -571,6 +582,37 @@ static inline int video_driver_set_ctrl(const struct device *dev, uint32_t cid)
 	}
 
 	return api->set_ctrl(dev, cid);
+}
+
+/**
+ * @brief Apply a group of controls together on a later frame.
+ *
+ * The driver applies all the values on the same frame: the first one on which every control
+ * can take effect, given the frames it takes on the sensor, and after the frame of the
+ * previous group. It sets @p tag on the buffers of that frame. The values are already checked
+ * against the range of each control.
+ *
+ * @param dev Pointer to the device structure.
+ * @param ctrls Controls and their values, all owned by @p dev.
+ * @param count Number of controls in @p ctrls.
+ * @param tag Value to set on the buffers of the frame, not 0.
+ *
+ * @retval 0 If successful
+ * @retval -ENOSYS API is not implemented.
+ * @retval -ENOTSUP A control cannot be applied on a given frame.
+ * @retval -ENOBUFS Too many groups are waiting for their frame.
+ */
+static inline int video_driver_queue_ctrls(const struct device *dev,
+					   const struct video_control *ctrls, size_t count,
+					   uint32_t tag)
+{
+	const struct video_driver_api *api = DEVICE_API_GET(video, dev);
+
+	if (api->queue_ctrls == NULL) {
+		return -ENOSYS;
+	}
+
+	return api->queue_ctrls(dev, ctrls, count, tag);
 }
 
 /**
