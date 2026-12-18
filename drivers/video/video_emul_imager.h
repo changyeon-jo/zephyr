@@ -19,8 +19,10 @@
  * reads the scene from the host, takes the next host frame if it is complete.
  *
  * @param dev The emulated imager.
+ *
+ * @return The tag of the group of controls that took effect on this frame, or 0 if none.
  */
-void emul_imager_frame_start(const struct device *dev);
+uint32_t emul_imager_frame_start(const struct device *dev);
 
 /**
  * @brief Read a line of the current frame of the emulated imager.

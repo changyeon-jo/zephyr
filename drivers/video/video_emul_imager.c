@@ -111,6 +111,19 @@ struct emul_imager_delayed {
 	bool pending;
 };
 
+/* Number of groups of controls that can wait for their frame */
+#define EMUL_IMAGER_REQUESTS 4
+
+/* A group of controls queued to take effect together on frame `at` */
+struct emul_imager_request {
+	uint32_t at;
+	uint32_t tag;
+	int32_t exposure;
+	int32_t gain;
+	bool has_exposure;
+	bool has_gain;
+};
+
 struct emul_imager_ctrls {
 	struct video_ctrl custom;
 	struct video_ctrl exposure;
@@ -133,6 +146,10 @@ struct emul_imager_data {
 	uint8_t lut5[32];
 	uint8_t lut6[64];
 	uint8_t lut8[256];
+	/* Groups of controls waiting for their frame, in the order of their frames */
+	struct emul_imager_request requests[EMUL_IMAGER_REQUESTS];
+	uint8_t request_first;
+	uint8_t request_count;
 	/* Number of frames started since the stream started */
 	uint32_t frame;
 	bool streaming;
@@ -478,11 +495,37 @@ void emul_imager_read_line(const struct device *dev, uint32_t line, uint8_t *dst
 	k_spin_unlock(&data->lock, key);
 }
 
-void emul_imager_frame_start(const struct device *dev)
+/* Take the group of controls due on frame `frame`, if any, and return its tag */
+static uint32_t emul_imager_take_request(struct emul_imager_data *data, uint32_t frame)
+{
+	struct emul_imager_request *req = &data->requests[data->request_first];
+
+	if (data->request_count == 0 || frame < req->at) {
+		return 0;
+	}
+
+	if (req->has_exposure) {
+		data->exposure.applied = req->exposure;
+		data->exposure.pending = false;
+	}
+
+	if (req->has_gain) {
+		data->gain.applied = req->gain;
+		data->gain.pending = false;
+	}
+
+	data->request_first = (data->request_first + 1) % EMUL_IMAGER_REQUESTS;
+	data->request_count--;
+
+	return req->tag;
+}
+
+uint32_t emul_imager_frame_start(const struct device *dev)
 {
 	struct emul_imager_data *data = dev->data;
 	k_spinlock_key_t key;
 	uint32_t frame;
+	uint32_t tag;
 
 #ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
 	emul_imager_host_poll(dev);
@@ -493,11 +536,71 @@ void emul_imager_frame_start(const struct device *dev)
 	bool exposure = emul_imager_take_ctrl(&data->exposure, frame);
 	bool gain = emul_imager_take_ctrl(&data->gain, frame);
 
-	if (exposure || gain) {
+	tag = emul_imager_take_request(data, frame);
+	if (exposure || gain || tag != 0) {
 		emul_imager_fill_line(data);
 	}
 
 	k_spin_unlock(&data->lock, key);
+
+	return tag;
+}
+
+/*
+ * Each control of the group takes effect `delay` frames after it is written, so a real driver
+ * would write each one `delay` frames before the frame of the group. As the emulated imager
+ * only needs the result, it applies all of them when that frame starts.
+ */
+static int emul_imager_queue_ctrls(const struct device *dev, const struct video_control *ctrls,
+				   size_t count, uint32_t tag)
+{
+	const struct emul_imager_config *cfg = dev->config;
+	struct emul_imager_data *data = dev->data;
+	struct emul_imager_request req = {.tag = tag};
+	uint8_t delay = 1;
+	k_spinlock_key_t key;
+	int ret = 0;
+
+	for (size_t i = 0; i < count; i++) {
+		switch (ctrls[i].id) {
+		case VIDEO_CID_EXPOSURE:
+			req.exposure = ctrls[i].val;
+			req.has_exposure = true;
+			delay = MAX(delay, cfg->exposure_delay);
+			break;
+		case VIDEO_CID_ANALOGUE_GAIN:
+			req.gain = ctrls[i].val;
+			req.has_gain = true;
+			delay = MAX(delay, cfg->gain_delay);
+			break;
+		default:
+			return -ENOTSUP;
+		}
+	}
+
+	key = k_spin_lock(&data->lock);
+
+	if (data->request_count == EMUL_IMAGER_REQUESTS) {
+		ret = -ENOBUFS;
+		goto unlock;
+	}
+
+	/* Stopped, the group can take effect on the first frame of the stream */
+	req.at = data->streaming ? data->frame + delay - 1U : 0;
+	if (data->request_count > 0) {
+		uint8_t last =
+			(data->request_first + data->request_count - 1) % EMUL_IMAGER_REQUESTS;
+
+		req.at = MAX(req.at, data->requests[last].at + 1U);
+	}
+
+	data->requests[(data->request_first + data->request_count) % EMUL_IMAGER_REQUESTS] = req;
+	data->request_count++;
+
+unlock:
+	k_spin_unlock(&data->lock, key);
+
+	return ret;
 }
 
 static int emul_imager_set_ctrl(const struct device *dev, uint32_t id)
@@ -652,6 +755,10 @@ static int emul_imager_set_stream(const struct device *dev, bool enable, enum vi
 	/* A new stream starts with every scheduled value in effect */
 	data->streaming = enable;
 	data->frame = 0;
+	/* Groups of controls left at the end of a stream are dropped, not those queued before it */
+	if (!enable) {
+		data->request_count = 0;
+	}
 	(void)emul_imager_take_ctrl(&data->exposure, UINT32_MAX);
 	(void)emul_imager_take_ctrl(&data->gain, UINT32_MAX);
 	emul_imager_fill_line(data);
@@ -669,6 +776,7 @@ static DEVICE_API(video, emul_imager_driver_api) = {
 	.get_format = emul_imager_get_fmt,
 	.get_caps = emul_imager_get_caps,
 	.set_stream = emul_imager_set_stream,
+	.queue_ctrls = emul_imager_queue_ctrls,
 };
 
 static int emul_imager_init_controls(const struct device *dev)

@@ -216,6 +216,7 @@ static void emul_rx_fill_stats(struct emul_rx_data *data, const struct video_buf
 	memcpy(mbuf->buffer, &stats, sizeof(stats));
 	mbuf->bytesused = sizeof(stats);
 	mbuf->sequence = vbuf->sequence;
+	mbuf->tag = vbuf->tag;
 	mbuf->timestamp = vbuf->timestamp;
 	mbuf->line_offset = 0;
 
@@ -228,7 +229,8 @@ static void emul_rx_fill_stats(struct emul_rx_data *data, const struct video_buf
 }
 
 /* Receive the frame that the imager just started into the buffer */
-static void emul_rx_fill(struct emul_rx_data *data, struct video_buffer *vbuf, uint32_t sequence)
+static void emul_rx_fill(struct emul_rx_data *data, struct video_buffer *vbuf, uint32_t sequence,
+			 uint32_t tag)
 {
 	const struct emul_rx_config *cfg = data->dev->config;
 	struct video_format *fmt = &data->fmt;
@@ -236,6 +238,7 @@ static void emul_rx_fill(struct emul_rx_data *data, struct video_buffer *vbuf, u
 	vbuf->bytesused = fmt->pitch * fmt->height;
 	vbuf->line_offset = 0;
 	vbuf->sequence = sequence;
+	vbuf->tag = tag;
 	vbuf->timestamp = k_uptime_get_32();
 
 	LOG_DBG("Inserting %u bytes into buffer %p", vbuf->bytesused, vbuf->buffer);
@@ -272,8 +275,9 @@ static void emul_rx_worker(struct k_work *work)
 		fmt->pixelformat, fmt->width, fmt->height);
 
 	while ((vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT)) != NULL) {
-		emul_imager_frame_start(cfg->source_dev);
-		emul_rx_fill(data, vbuf, data->sequence++);
+		uint32_t tag = emul_imager_frame_start(cfg->source_dev);
+
+		emul_rx_fill(data, vbuf, data->sequence++, tag);
 	}
 }
 
@@ -284,8 +288,9 @@ static void emul_rx_frame_worker(struct k_work *work)
 	const struct emul_rx_config *cfg = data->dev->config;
 	uint32_t sequence = data->sequence++;
 	struct video_buffer *vbuf;
+	uint32_t tag;
 
-	emul_imager_frame_start(cfg->source_dev);
+	tag = emul_imager_frame_start(cfg->source_dev);
 
 	vbuf = k_fifo_get(&data->fifo_in, K_NO_WAIT);
 	if (vbuf == NULL) {
@@ -293,7 +298,7 @@ static void emul_rx_frame_worker(struct k_work *work)
 		return;
 	}
 
-	emul_rx_fill(data, vbuf, sequence);
+	emul_rx_fill(data, vbuf, sequence, tag);
 }
 
 static void emul_rx_frame_tick(struct k_timer *timer)
