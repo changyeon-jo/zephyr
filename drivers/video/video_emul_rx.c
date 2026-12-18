@@ -245,7 +245,8 @@ static void emul_rx_fill(struct emul_rx_data *data, struct video_buffer *vbuf, u
 	 * the whole frame. vbuf->size is already checked in emul_rx_enqueue().
 	 */
 	for (size_t i = 0; i + fmt->pitch <= vbuf->bytesused; i += fmt->pitch) {
-		memcpy(vbuf->buffer + i, cfg->source_dev->data, fmt->pitch);
+		emul_imager_read_line(cfg->source_dev, i / fmt->pitch, vbuf->buffer + i,
+				      fmt->pitch);
 	}
 
 	emul_rx_fill_stats(data, vbuf);

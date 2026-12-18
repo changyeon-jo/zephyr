@@ -8,7 +8,20 @@ config VIDEO_EMUL_IMAGER
 	help
 	  Enable driver for the emulated Imager. A line buffer contains
 	  the color pattern within the imager data struct, at the first
-	  field, and the "zephyr,video-emul-rx" driver will memcpy() this
+	  field, and the "zephyr,video-emul-rx" driver will copy this
 	  line over a full frame, simulating a MIPI link transmetting
 	  the lines of data from the imager to the memory.  The default
 	  value fits 2 bit-per-pixel, 640 pixel-wide frames.
+
+config VIDEO_EMUL_IMAGER_HOST_FRAMES
+	bool "Read the scene of the emulated imager from the host"
+	default y if $(dt_compat_any_has_prop,$(DT_COMPAT_ZEPHYR_VIDEO_EMUL_IMAGER),fifo-path)
+	depends on VIDEO_EMUL_IMAGER
+	depends on NATIVE_LIBRARY
+	select NATIVE_USE_NSI_ERRNO
+	help
+	  On the native simulator, let the emulated imagers with a fifo-path
+	  devicetree property read the scene from a named pipe (FIFO) on the
+	  host, fed with raw frames in the format of the imager, for instance
+	  by ffmpeg. The exposure and gain apply to these frames as to the
+	  built-in pattern.

@@ -17,6 +17,14 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/video/video.h>
 
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+#include <nsi_errno.h>
+#include <nsi_host_trampolines.h>
+
+#include "soc.h"
+#include "video_native_sim_fifo_bottom.h"
+#endif
+
 #include "video_common.h"
 #include "video_emul_imager.h"
 
@@ -66,12 +74,32 @@ struct emul_imager_mode {
 #define EMUL_IMAGER_EXPOSURE_DEF 100
 #define EMUL_IMAGER_GAIN_DEF     16
 
+/* Largest frame of the emulated imager, for the frames read from the host */
+#define EMUL_IMAGER_FRAME_SIZE_MAX (320 * 240 * sizeof(uint16_t))
+
 struct emul_imager_config {
 	struct i2c_dt_spec i2c;
 	/* Frames after which a new exposure or gain takes effect, as with real sensors */
 	uint8_t exposure_delay;
 	uint8_t gain_delay;
+	/* Host FIFO to read the scene from, and two frames to read it into, or NULL */
+	const char *fifo_path;
+	uint8_t (*host_frames)[EMUL_IMAGER_FRAME_SIZE_MAX];
 };
+
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+/* The scene in front of the sensor, as frames read from the host */
+struct emul_imager_host {
+	int fd;
+	/* The driver created the FIFO, so it removes it on exit */
+	bool created;
+	/* Frame being read, and the number of bytes of it read so far */
+	uint8_t *incoming;
+	size_t offset;
+	/* Last complete frame, or NULL until the host sends one */
+	const uint8_t *scene;
+};
+#endif
 
 /* A control whose new value takes effect on a later frame */
 struct emul_imager_delayed {
@@ -108,6 +136,9 @@ struct emul_imager_data {
 	/* Number of frames started since the stream started */
 	uint32_t frame;
 	bool streaming;
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+	struct emul_imager_host host;
+#endif
 };
 
 /* All the I2C registers sent on various scenario */
@@ -361,11 +392,104 @@ static bool emul_imager_take_ctrl(struct emul_imager_delayed *ctrl, uint32_t fra
 	return true;
 }
 
+static size_t emul_imager_frame_size(const struct video_format *fmt)
+{
+	return fmt->width * fmt->height * video_bits_per_pixel(fmt->pixelformat) / BITS_PER_BYTE;
+}
+
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+/*
+ * Read what the host sent of its next frame, without blocking, and make it the scene once it
+ * is complete. At most one frame is taken per frame of the sensor, so a host writing faster
+ * than the frame rate is slowed down by the pipe, while a slower one has its last frame
+ * repeated.
+ */
+static void emul_imager_host_poll(const struct device *dev)
+{
+	const struct emul_imager_config *cfg = dev->config;
+	struct emul_imager_data *data = dev->data;
+	struct emul_imager_host *host = &data->host;
+	k_spinlock_key_t key;
+	int ret;
+
+	if (host->fd < 0) {
+		return;
+	}
+
+	ret = video_nsi_fifo_read_bottom(host->fd, host->incoming,
+					 emul_imager_frame_size(&data->fmt), &host->offset);
+	if (ret == -NSI_ERRNO_MID_EPIPE) {
+		/* The writer left: drop its partial frame so that the next one starts aligned */
+		host->offset = 0;
+		return;
+	}
+	if (ret < 0) {
+		return;
+	}
+
+	key = k_spin_lock(&data->lock);
+	host->scene = host->incoming;
+	host->incoming = cfg->host_frames[host->incoming == cfg->host_frames[0] ? 1 : 0];
+	host->offset = 0;
+	k_spin_unlock(&data->lock, key);
+}
+
+/* The light of the scene reaches the sensor through the exposure and gain in use */
+static void emul_imager_expose_line(struct emul_imager_data *data, const uint8_t *src, uint8_t *dst,
+				    size_t size)
+{
+	if (data->fmt.pixelformat == VIDEO_PIX_FMT_RGB565) {
+		for (size_t i = 0; i + sizeof(uint16_t) <= size; i += sizeof(uint16_t)) {
+			uint16_t px = sys_get_le16(&src[i]);
+
+			px = (uint16_t)((data->lut5[px >> 11] << 11) |
+					(data->lut6[(px >> 5) & 0x3f] << 5) |
+					data->lut5[px & 0x1f]);
+			sys_put_le16(px, &dst[i]);
+		}
+	} else {
+		/* Y'CbCr: only the luma follows the exposure and gain */
+		for (size_t i = 0; i < size; i++) {
+			dst[i] = (i % 2 == 0) ? data->lut8[src[i]] : src[i];
+		}
+	}
+}
+#endif
+
+void emul_imager_read_line(const struct device *dev, uint32_t line, uint8_t *dst, size_t size)
+{
+	struct emul_imager_data *data = dev->data;
+	size_t pitch = emul_imager_frame_size(&data->fmt) / data->fmt.height;
+	k_spinlock_key_t key = k_spin_lock(&data->lock);
+
+	size = MIN(size, pitch);
+
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+	if (data->host.scene != NULL && line < data->fmt.height) {
+		emul_imager_expose_line(data, &data->host.scene[line * pitch], dst, size);
+		k_spin_unlock(&data->lock, key);
+		return;
+	}
+#else
+	ARG_UNUSED(line);
+#endif
+
+	memcpy(dst, data->framebuffer, size);
+	k_spin_unlock(&data->lock, key);
+}
+
 void emul_imager_frame_start(const struct device *dev)
 {
 	struct emul_imager_data *data = dev->data;
-	k_spinlock_key_t key = k_spin_lock(&data->lock);
-	uint32_t frame = data->frame++;
+	k_spinlock_key_t key;
+	uint32_t frame;
+
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+	emul_imager_host_poll(dev);
+#endif
+
+	key = k_spin_lock(&data->lock);
+	frame = data->frame++;
 	bool exposure = emul_imager_take_ctrl(&data->exposure, frame);
 	bool gain = emul_imager_take_ctrl(&data->gain, frame);
 
@@ -496,6 +620,11 @@ static int emul_imager_set_fmt(const struct device *const dev, struct video_form
 	data->fmt_id = fmt_id;
 	data->fmt = *fmt;
 	emul_imager_fill_line(data);
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+	/* The host frames now come in the new format */
+	data->host.scene = NULL;
+	data->host.offset = 0;
+#endif
 	k_spin_unlock(&data->lock, key);
 
 	return 0;
@@ -560,6 +689,54 @@ static int emul_imager_init_controls(const struct device *dev)
 	return video_register_ctrl(&drv_data->ctrls.gain, dev);
 }
 
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+/* Frames the host pipe is enlarged to hold, so that a frame is written at once */
+#define EMUL_IMAGER_PIPE_FRAMES 2
+
+static int emul_imager_host_init(const struct device *dev)
+{
+	const struct emul_imager_config *cfg = dev->config;
+	struct emul_imager_host *host = &((struct emul_imager_data *)dev->data)->host;
+	int ret;
+
+	host->fd = -1;
+	if (cfg->fifo_path == NULL) {
+		return 0;
+	}
+
+	/* Created now, so that a writer can attach at any time, streaming or not */
+	ret = video_nsi_fifo_open_bottom(cfg->fifo_path, &host->created);
+	if (ret < 0) {
+		LOG_ERR("Could not open the host FIFO %s (%d)", cfg->fifo_path,
+			-nsi_errno_from_mid(-ret));
+		return -nsi_errno_from_mid(-ret);
+	}
+
+	host->fd = ret;
+	host->incoming = cfg->host_frames[0];
+
+	ret = video_nsi_fifo_grow_pipe_bottom(host->fd,
+					      EMUL_IMAGER_PIPE_FRAMES * EMUL_IMAGER_FRAME_SIZE_MAX);
+	if (ret >= 0 && (size_t)ret < EMUL_IMAGER_FRAME_SIZE_MAX) {
+		LOG_WRN("Host FIFO capped at %d bytes, less than a frame", ret);
+	}
+
+	LOG_INF("Reading the scene from the host FIFO %s", cfg->fifo_path);
+
+	return 0;
+}
+
+static void emul_imager_host_cleanup(const struct device *dev)
+{
+	const struct emul_imager_config *cfg = dev->config;
+	struct emul_imager_host *host = &((struct emul_imager_data *)dev->data)->host;
+
+	if (host->created) {
+		video_nsi_fifo_unlink_bottom(cfg->fifo_path);
+	}
+}
+#endif
+
 int emul_imager_init(const struct device *dev)
 {
 	struct video_format fmt = {
@@ -597,9 +774,39 @@ int emul_imager_init(const struct device *dev)
 			fmt.pixelformat, fmt.width, fmt.height);
 	}
 
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+	ret = emul_imager_host_init(dev);
+	if (ret < 0) {
+		return ret;
+	}
+#endif
+
 	/* Initialize controls */
 	return emul_imager_init_controls(dev);
 }
+
+#ifdef CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES
+#define EMUL_IMAGER_HAS_HOST(inst) DT_INST_NODE_HAS_PROP(inst, fifo_path)
+
+/* Frames are only allocated for the instances reading from the host */
+#define EMUL_IMAGER_HOST_DEFINE(inst)                                                              \
+	IF_ENABLED(EMUL_IMAGER_HAS_HOST(inst),                                                     \
+		   (static uint8_t emul_imager_host_frames_##inst[2][EMUL_IMAGER_FRAME_SIZE_MAX];))
+
+#define EMUL_IMAGER_HOST_FRAMES(inst)                                                              \
+	COND_CODE_1(EMUL_IMAGER_HAS_HOST(inst), (emul_imager_host_frames_##inst), (NULL))
+
+#define EMUL_IMAGER_HOST_CLEANUP(inst)                                                             \
+	static void emul_imager_host_cleanup_##inst(void)                                          \
+	{                                                                                          \
+		emul_imager_host_cleanup(DEVICE_DT_INST_GET(inst));                                \
+	}                                                                                          \
+	NATIVE_TASK(emul_imager_host_cleanup_##inst, ON_EXIT, 1);
+#else
+#define EMUL_IMAGER_HOST_DEFINE(inst)
+#define EMUL_IMAGER_HOST_FRAMES(inst) NULL
+#define EMUL_IMAGER_HOST_CLEANUP(inst)
+#endif
 
 #define EMUL_IMAGER_DEFINE(inst)                                                                   \
 	static struct emul_imager_data emul_imager_data_##inst = {                                 \
@@ -613,16 +820,22 @@ int emul_imager_init(const struct device *dev)
 			       .range = {.min = 1, .max = 64, .def = EMUL_IMAGER_GAIN_DEF}},       \
 	};                                                                                         \
                                                                                                    \
+	EMUL_IMAGER_HOST_DEFINE(inst)                                                              \
+                                                                                                   \
 	static const struct emul_imager_config emul_imager_cfg_##inst = {                          \
 		.i2c = /* I2C_DT_SPEC_INST_GET(inst) */ {0},                                       \
 		.exposure_delay = DT_INST_PROP(inst, exposure_delay),                              \
 		.gain_delay = DT_INST_PROP(inst, gain_delay),                                      \
+		.fifo_path = DT_INST_PROP_OR(inst, fifo_path, NULL),                               \
+		.host_frames = EMUL_IMAGER_HOST_FRAMES(inst),                                      \
 	};                                                                                         \
                                                                                                    \
 	DEVICE_DT_INST_DEFINE(inst, &emul_imager_init, NULL, &emul_imager_data_##inst,             \
 			      &emul_imager_cfg_##inst, POST_KERNEL, CONFIG_VIDEO_INIT_PRIORITY,    \
 			      &emul_imager_driver_api);                                            \
                                                                                                    \
-	VIDEO_DEVICE_DEFINE(emul_imager_##inst, DEVICE_DT_INST_GET(inst), NULL);
+	VIDEO_DEVICE_DEFINE(emul_imager_##inst, DEVICE_DT_INST_GET(inst), NULL);                   \
+                                                                                                   \
+	EMUL_IMAGER_HOST_CLEANUP(inst)
 
 DT_INST_FOREACH_STATUS_OKAY(EMUL_IMAGER_DEFINE)

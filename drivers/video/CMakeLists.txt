@@ -94,7 +94,7 @@ if(CONFIG_VIDEO_SW_GENERATOR)
     endif()
 endif()
 
-if(CONFIG_VIDEO_NATIVE_SIM_FIFO)
+if(CONFIG_VIDEO_NATIVE_SIM_FIFO OR CONFIG_VIDEO_EMUL_IMAGER_HOST_FRAMES)
   target_sources(native_simulator INTERFACE video_native_sim_fifo_bottom.c)
 endif()
 

@@ -23,6 +23,14 @@ properties:
       Number of frames after which a new analogue gain takes effect while streaming. A value of
       1 applies it to the next frame; 0 applies it at once.
 
+  fifo-path:
+    type: string
+    description: |
+      Path of a named pipe (FIFO) on the host to read the scene from, on the native simulator
+      only. It is created if needed, and fed with raw frames in the format of the imager, for
+      instance by ffmpeg. Until a complete frame arrives, the imager outputs its built-in
+      pattern; when no new frame is there, it repeats the last one.
+
 child-binding:
   child-binding:
     include: video-interfaces.yaml
